@@ -8,6 +8,7 @@
     "start": "node ../../dist/apps/api/src/server.js"
   },
   "dependencies": {
-    "fastify": "^5.2.1"
+    "fastify": "^5.2.1",
+    "pg": "^8.13.3"
   }
 }
