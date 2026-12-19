@@ -40,8 +40,9 @@ app.addHook("onClose", async () => { await database?.end(); });
 
 
 const authSecret = process.env.AUTH_OTP_SECRET;
-const otpDeliveryUrl = process.env.OTP_DELIVERY_URL;
-const otpDeliveryToken = process.env.OTP_DELIVERY_TOKEN;
+const termiiApiKey = process.env.TERMII_API_KEY;
+const termiiSenderId = process.env.TERMII_SENDER_ID || "N-Alert";
+const termiiBaseUrl = (process.env.TERMII_BASE_URL || "https://api.ng.termii.com/api").replace(/\/$/, "");
 const otpDigest = (phone: string, code: string) => createHmac("sha256", authSecret ?? "").update(phone + ":" + code).digest("hex");
 const safeHexEqual = (left: string, right: string) => {
   if (!/^[a-f0-9]{64}$/i.test(left) || !/^[a-f0-9]{64}$/i.test(right)) return false;
@@ -70,15 +71,32 @@ app.post<{ Body: { phoneE164: string } }>("/v1/auth/otp/request", async (request
   if (!database) return reply.code(503).send({ error: "Database unavailable" });
   const phone = request.body?.phoneE164;
   if (typeof phone !== "string" || !/^\+[1-9]\d{7,14}$/.test(phone)) return reply.code(400).send({ error: "Valid phoneE164 required" });
-  if (!authSecret || !otpDeliveryUrl || !otpDeliveryToken) return reply.code(503).send({ error: "OTP delivery is not configured. Configure the approved SMS provider before enabling sign-in." });
+  if (!authSecret || !termiiApiKey || !termiiSenderId) return reply.code(503).send({ error: "Termii SMS is not configured. Add the API key and approved sender ID in deployment secrets." });
   const recent = await database.query("SELECT count(*)::int AS count FROM auth_challenges WHERE phone_e164=$1 AND created_at > now()-interval '1 hour'",[phone]);
   if (Number(recent.rows[0].count) >= 5) return reply.code(429).send({ error: "Too many codes requested. Try again later." });
   const code = String(randomInt(100000, 1000000));
   const codeHash = otpDigest(phone, code);
   const challenge = await database.query("INSERT INTO auth_challenges(phone_e164,code_hash,expires_at) VALUES ($1,$2,now()+interval '5 minutes') RETURNING id",[phone,codeHash]);
   try {
-    const delivery = await fetch(otpDeliveryUrl,{method:"POST",headers:{"content-type":"application/json","authorization":"Bearer "+otpDeliveryToken},body:JSON.stringify({to:phone,message:"Your Digital Ajo verification code is "+code+". It expires in 5 minutes."})});
-    if (!delivery.ok) throw new Error("SMS provider rejected the request");
+    const termiiPhone = phone.replace(/^\+/, "");
+    const delivery = await fetch(termiiBaseUrl + "/sms/send", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      signal: AbortSignal.timeout(12000),
+      body: JSON.stringify({
+        api_key: termiiApiKey,
+        to: termiiPhone,
+        from: termiiSenderId,
+        sms: "Your Digital Ajo verification code is " + code + ". It expires in 5 minutes. Do not share this code.",
+        type: "plain",
+        channel: "generic"
+      })
+    });
+    const providerResult = await delivery.json().catch(() => ({})) as { message?: string; message_id?: string; code?: string };
+    if (!delivery.ok || !providerResult.message_id) {
+      request.log.warn({ status: delivery.status, providerCode: providerResult.code, providerMessage: providerResult.message }, "Termii SMS delivery rejected");
+      throw new Error("Termii did not accept the SMS request");
+    }
     return reply.code(202).send({challengeId:challenge.rows[0].id,expiresInSeconds:300,message:"Verification code sent."});
   } catch (error) {
     await database.query("DELETE FROM auth_challenges WHERE id=$1",[challenge.rows[0].id]);
@@ -125,7 +143,7 @@ app.get("/v1/auth/me",async(request,reply)=>{
 app.get("/v1/system/readiness", async (_request, reply) => {
   const checks = {
     database: !!database,
-    otp: !!(authSecret && otpDeliveryUrl && otpDeliveryToken),
+    otp: !!(authSecret && termiiApiKey && termiiSenderId),
     payments: !!(process.env.PAYMENTS_PROVIDER && process.env.PAYMENTS_API_KEY && process.env.PAYMENTS_WEBHOOK_SECRET),
     kyc: !!(process.env.KYC_PROVIDER && process.env.KYC_API_KEY),
     admin: !!process.env.ADMIN_API_TOKEN
