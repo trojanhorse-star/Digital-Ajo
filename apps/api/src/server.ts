@@ -41,8 +41,8 @@ app.addHook("onClose", async () => { await database?.end(); });
 
 const authSecret = process.env.AUTH_OTP_SECRET;
 const termiiApiKey = process.env.TERMII_API_KEY;
-const termiiSenderId = process.env.TERMII_SENDER_ID || "N-Alert";
-const termiiBaseUrl = (process.env.TERMII_BASE_URL || "https://api.ng.termii.com/api").replace(/\/$/, "");
+const termiiSenderId = process.env.TERMII_SENDER_ID;
+const termiiBaseUrl = (process.env.TERMII_BASE_URL || "https://v4.api.termii.com").replace(/\/$/, "");
 const otpDigest = (phone: string, code: string) => createHmac("sha256", authSecret ?? "").update(phone + ":" + code).digest("hex");
 const safeHexEqual = (left: string, right: string) => {
   if (!/^[a-f0-9]{64}$/i.test(left) || !/^[a-f0-9]{64}$/i.test(right)) return false;
@@ -79,7 +79,7 @@ app.post<{ Body: { phoneE164: string } }>("/v1/auth/otp/request", async (request
   const challenge = await database.query("INSERT INTO auth_challenges(phone_e164,code_hash,expires_at) VALUES ($1,$2,now()+interval '5 minutes') RETURNING id",[phone,codeHash]);
   try {
     const termiiPhone = phone.replace(/^\+/, "");
-    const delivery = await fetch(termiiBaseUrl + "/sms/send", {
+    const delivery = await fetch(termiiBaseUrl + "/api/sms/send", {
       method: "POST",
       headers: { "content-type": "application/json" },
       signal: AbortSignal.timeout(12000),
@@ -89,7 +89,7 @@ app.post<{ Body: { phoneE164: string } }>("/v1/auth/otp/request", async (request
         from: termiiSenderId,
         sms: "Your Digital Ajo verification code is " + code + ". It expires in 5 minutes. Do not share this code.",
         type: "plain",
-        channel: "generic"
+        channel: "dnd"
       })
     });
     const providerResult = await delivery.json().catch(() => ({})) as { message?: string; message_id?: string; code?: string };
