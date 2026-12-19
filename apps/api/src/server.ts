@@ -2,14 +2,14 @@ import Fastify from "fastify";
 import { Pool } from "pg";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash, randomBytes, randomInt } from "node:crypto";
 import { AjoService, type GroupConfig } from "../../../packages/core/src/index.js";
 
 const database = process.env.DATABASE_URL ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.DATABASE_SSL === "false" ? false : { rejectUnauthorized: false }, max: 5, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000 }) : null;
 async function migrateDatabase() {
   if (!database) return;
   await database.query("CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-  for (const name of ["0001_initial.sql", "0002_ledger_immutability.sql", "0003_ledger_balance_check.sql", "0004_group_invitations.sql", "0005_persistent_cycles.sql"]) {
+  for (const name of ["0001_initial.sql", "0002_ledger_immutability.sql", "0003_ledger_balance_check.sql", "0004_group_invitations.sql", "0005_persistent_cycles.sql", "0006_auth_sessions.sql"]) {
     const done = await database.query("SELECT 1 FROM schema_migrations WHERE name = $1", [name]);
     if (done.rowCount) continue;
     const sql = await readFile(resolve(process.cwd(), "migrations", name), "utf8");
@@ -32,6 +32,76 @@ app.get("/health", async (_request, reply) => {
   catch { return reply.code(503).send({ status: "degraded", service: "digital-ajo-api", database: "unavailable", mode: "sandbox" }); }
 });
 app.addHook("onClose", async () => { await database?.end(); });
+
+
+const authSecret = process.env.AUTH_OTP_SECRET;
+const otpDeliveryUrl = process.env.OTP_DELIVERY_URL;
+const otpDeliveryToken = process.env.OTP_DELIVERY_TOKEN;
+
+app.post<{ Body: { phoneE164: string } }>("/v1/auth/otp/request", async (request, reply) => {
+  if (!database) return reply.code(503).send({ error: "Database unavailable" });
+  const phone = request.body?.phoneE164;
+  if (typeof phone !== "string" || !/^\+[1-9]\d{7,14}$/.test(phone)) return reply.code(400).send({ error: "Valid phoneE164 required" });
+  if (!authSecret || !otpDeliveryUrl || !otpDeliveryToken) return reply.code(503).send({ error: "OTP delivery is not configured. Configure the approved SMS provider before enabling sign-in." });
+  const recent = await database.query("SELECT count(*)::int AS count FROM auth_challenges WHERE phone_e164=$1 AND created_at > now()-interval '1 hour'",[phone]);
+  if (Number(recent.rows[0].count) >= 5) return reply.code(429).send({ error: "Too many codes requested. Try again later." });
+  const code = String(randomInt(100000, 1000000));
+  const codeHash = createHash("sha256").update(authSecret + ":" + phone + ":" + code).digest("hex");
+  const challenge = await database.query("INSERT INTO auth_challenges(phone_e164,code_hash,expires_at) VALUES ($1,$2,now()+interval '5 minutes') RETURNING id",[phone,codeHash]);
+  try {
+    const delivery = await fetch(otpDeliveryUrl,{method:"POST",headers:{"content-type":"application/json","authorization":"Bearer "+otpDeliveryToken},body:JSON.stringify({to:phone,message:"Your Digital Ajo verification code is "+code+". It expires in 5 minutes."})});
+    if (!delivery.ok) throw new Error("SMS provider rejected the request");
+    return reply.code(202).send({challengeId:challenge.rows[0].id,expiresInSeconds:300,message:"Verification code sent."});
+  } catch (error) {
+    await database.query("DELETE FROM auth_challenges WHERE id=$1",[challenge.rows[0].id]);
+    request.log.error(error);
+    return reply.code(502).send({error:"Could not deliver verification code"});
+  }
+});
+
+app.post<{ Body: { challengeId:string; phoneE164:string; code:string } }>("/v1/auth/otp/verify",async(request,reply)=>{
+  if(!database)return reply.code(503).send({error:"Database unavailable"});
+  const {challengeId,phoneE164,code}=request.body||{};
+  if(typeof challengeId!=="string"||typeof phoneE164!=="string"||typeof code!=="string"||!/^\d{6}$/.test(code))return reply.code(400).send({error:"Challenge, phone and six-digit code required"});
+  if(!authSecret)return reply.code(503).send({error:"Authentication is not configured"});
+  const client=await database.connect();
+  try{
+    await client.query("BEGIN");
+    const result=await client.query("SELECT * FROM auth_challenges WHERE id=$1 AND phone_e164=$2 FOR UPDATE",[challengeId,phoneE164]);
+    if(!result.rowCount){await client.query("ROLLBACK");return reply.code(400).send({error:"Invalid or expired code"});}
+    const challenge=result.rows[0];
+    if(challenge.consumed_at||new Date(challenge.expires_at).getTime()<Date.now()||Number(challenge.attempts)>=5){await client.query("ROLLBACK");return reply.code(400).send({error:"Invalid or expired code"});}
+    const supplied=createHash("sha256").update(authSecret+":"+phoneE164+":"+code).digest("hex");
+    if(supplied!==challenge.code_hash){await client.query("UPDATE auth_challenges SET attempts=attempts+1 WHERE id=$1",[challengeId]);await client.query("COMMIT");return reply.code(400).send({error:"Invalid or expired code"});}
+    await client.query("UPDATE auth_challenges SET consumed_at=now() WHERE id=$1",[challengeId]);
+    const user=await client.query("INSERT INTO users(phone_e164) VALUES ($1) ON CONFLICT(phone_e164) DO UPDATE SET updated_at=now() RETURNING id,phone_e164,full_name,verification_tier",[phoneE164]);
+    const token=randomBytes(32).toString("base64url");
+    const tokenHash=createHash("sha256").update(token).digest("hex");
+    await client.query("INSERT INTO auth_sessions(user_id,token_hash,expires_at) VALUES ($1,$2,now()+interval '30 days')",[user.rows[0].id,tokenHash]);
+    await client.query("COMMIT");
+    return reply.send({user:user.rows[0],accessToken:token,tokenType:"Bearer",expiresInSeconds:2592000});
+  }catch(error){await client.query("ROLLBACK");request.log.error(error);return reply.code(500).send({error:"Could not verify code"});}
+  finally{client.release();}
+});
+
+app.get("/v1/auth/me",async(request,reply)=>{
+  if(!database)return reply.code(503).send({error:"Database unavailable"});
+  const token=request.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
+  if(!token)return reply.code(401).send({error:"Authentication required"});
+  const hash=createHash("sha256").update(token).digest("hex");
+  const result=await database.query("SELECT u.id,u.phone_e164,u.full_name,u.verification_tier FROM auth_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now()",[hash]);
+  if(!result.rowCount)return reply.code(401).send({error:"Session expired"});
+  return {user:result.rows[0]};
+});
+
+app.post("/v1/auth/logout",async(request,reply)=>{
+  if(!database)return reply.code(503).send({error:"Database unavailable"});
+  const token=request.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
+  if(!token)return reply.code(401).send({error:"Authentication required"});
+  const hash=createHash("sha256").update(token).digest("hex");
+  await database.query("UPDATE auth_sessions SET revoked_at=now() WHERE token_hash=$1 AND revoked_at IS NULL",[hash]);
+  return reply.code(204).send();
+});
 
 type CreateGroupBody = { config: Omit<GroupConfig, "startDate"> & { startDate: string }; payoutOrder: number[]; organizer: { phoneE164: string; fullName?: string } };
 
