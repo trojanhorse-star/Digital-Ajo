@@ -44,7 +44,7 @@ export class AjoService {
   private readonly payments = new Map<string, MockPayment>();
   private readonly payouts = new Map<string, AjoPayout>();
   private readonly ledger: LedgerTransaction[] = [];
-  private readonly idempotency = new Map<string, MockPayment>();
+  private readonly idempotency = new Map<string, { fingerprint: string; payment: MockPayment }>();
 
   createGroup(config: GroupConfig, payoutOrder: number[]): AjoGroup {
     const cycles = buildCyclePlan(config, payoutOrder);
@@ -67,8 +67,12 @@ export class AjoService {
     idempotencyKey: string;
   }): MockPayment {
     if (!input.idempotencyKey.trim()) throw new Error("Idempotency key is required");
+    const fingerprint = [input.groupId, input.cycleNumber, input.memberPosition, input.amountKobo].join(":");
     const previous = this.idempotency.get(input.idempotencyKey);
-    if (previous) return structuredClone(previous);
+    if (previous) {
+      if (previous.fingerprint !== fingerprint) throw new Error("Idempotency key was already used for a different request");
+      return structuredClone(previous.payment);
+    }
 
     const group = this.requireGroup(input.groupId);
     const cycle = group.cycles.find((item) => item.number === input.cycleNumber);
@@ -97,7 +101,7 @@ export class AjoService {
       receivedAt: new Date()
     };
     this.payments.set(payment.reference, payment);
-    this.idempotency.set(input.idempotencyKey, payment);
+    this.idempotency.set(input.idempotencyKey, { fingerprint, payment });
     const transaction: LedgerTransaction = {
       reference: payment.reference,
       occurredAt: payment.receivedAt,
