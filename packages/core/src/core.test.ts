@@ -34,6 +34,12 @@ describe("money calculations", () => {
     expect(calculatePayout(10_000_000, 100_000)).toBe(9_900_000);
   });
 
+  it("converts decimal naira values exactly without floating-point drift", async () => {
+    const { nairaToKobo } = await import("./index.js");
+    expect(nairaToKobo(0.29)).toBe(29);
+    expect(nairaToKobo(1250.5)).toBe(125050);
+  });
+
   it("rejects invalid or unsafe money values", () => {
     expect(() => calculatePot(-1, 10)).toThrow();
     expect(() => calculatePot(1_000, 2)).toThrow();
