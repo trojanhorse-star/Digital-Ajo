@@ -31,6 +31,7 @@ class MainActivity : Activity() {
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                 val uri = request.url
+                if (uri.path?.lowercase()?.endsWith(".apk") == true) return false
                 if ((uri.scheme == "https" || uri.scheme == "http") && uri.host == appHost) return false
                 if (uri.scheme == "https" || uri.scheme == "http" || uri.scheme == "mailto" || uri.scheme == "tel") {
                     startActivity(Intent(Intent.ACTION_VIEW, uri))
