@@ -38,6 +38,13 @@ describe("AjoService sandbox lifecycle", () => {
     expect(service.snapshot().payments).toHaveLength(1);
   });
 
+  it("rejects reuse of an idempotency key with different payment details", () => {
+    const service = new AjoService();
+    const group = service.createGroup(config, [1, 2, 3]);
+    service.recordMockContribution({ groupId: group.id, cycleNumber: 1, memberPosition: 1, amountKobo: config.contributionKobo, idempotencyKey: "collision" });
+    expect(() => service.recordMockContribution({ groupId: group.id, cycleNumber: 1, memberPosition: 2, amountKobo: config.contributionKobo, idempotencyKey: "collision" })).toThrow("different request");
+  });
+
   it("simulates a payout only when all members have paid", () => {
     const service = new AjoService();
     const group = service.createGroup(config, [3, 1, 2]);
