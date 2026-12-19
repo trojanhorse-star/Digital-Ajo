@@ -15,11 +15,13 @@ export function nairaToKobo(naira: number): Kobo {
   if (!Number.isFinite(naira) || naira < 0) {
     throw new RangeError("naira must be a non-negative finite number");
   }
-  const scaled = naira * 100;
-  if (!Number.isSafeInteger(scaled)) {
-    throw new RangeError("naira amount must resolve to whole kobo");
-  }
-  return scaled;
+  const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(String(naira));
+  if (!match) throw new RangeError("naira must have no more than two decimal places");
+  const whole = Number(match[1]);
+  const fraction = Number((match[2] ?? "").padEnd(2, "0"));
+  const result = whole * 100 + fraction;
+  if (!Number.isSafeInteger(result)) throw new RangeError("amount exceeds safe integer range");
+  return result;
 }
 
 export function formatNaira(amountKobo: Kobo): string {
