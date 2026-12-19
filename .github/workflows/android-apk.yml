@@ -30,6 +30,11 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
+      - name: Restore consistent test signing key
+        run: |
+          mkdir -p "$HOME/.android"
+          base64 --decode android/digitalajo-debug.keystore.b64 > "$HOME/.android/debug.keystore"
+          chmod 600 "$HOME/.android/debug.keystore"
       - name: Build installable APK
         working-directory: android
         run: gradle --no-daemon assembleDebug -PversionCode=${{ github.run_number }} -PversionName=1.0.${{ github.run_number }}
