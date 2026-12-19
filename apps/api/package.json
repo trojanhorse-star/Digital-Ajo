@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/server.ts",
+    "build": "cd ../.. && pnpm -w run build && pnpm -w run typecheck && pnpm -w run test",
     "start": "node ../../dist/apps/api/src/server.js"
   },
   "dependencies": {
