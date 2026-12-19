@@ -7,6 +7,8 @@ android {
     namespace = "com.trojanhorsestar.digitalajo"
     compileSdk = 35
 
+    buildFeatures { buildConfig = true }
+
     defaultConfig {
         applicationId = "com.trojanhorsestar.digitalajo"
         minSdk = 23
