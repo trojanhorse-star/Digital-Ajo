@@ -1,0 +1,20 @@
+{
+  "name": "digital-ajo",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Trust-first rotating savings groups for Nigeria",
+  "packageManager": "pnpm@9.15.4",
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc -p tsconfig.build.json",
+    "dev:api": "tsx watch apps/api/src/server.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.4",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.5"
+  }
+}
