@@ -122,6 +122,32 @@ app.get("/v1/auth/me",async(request,reply)=>{
   return {user:result.rows[0]};
 });
 
+app.get("/v1/dashboard", async (request, reply) => {
+  if (!database) return reply.code(503).send({ error: "Database unavailable" });
+  const signedIn = await requireSession(request.headers.authorization, reply);
+  if (!signedIn) return;
+  const [groupStats, contributionStats, payoutStats, recent, upcoming] = await Promise.all([
+    database.query("SELECT count(*)::int AS total,count(*) FILTER (WHERE g.status='active')::int AS active FROM memberships m JOIN groups g ON g.id=m.group_id WHERE m.user_id=$1 AND m.status='joined'",[signedIn.id]),
+    database.query("SELECT count(*)::int AS count,COALESCE(sum(c.amount_kobo),0)::text AS total_kobo FROM contributions c JOIN memberships m ON m.id=c.membership_id WHERE m.user_id=$1 AND c.status='confirmed'",[signedIn.id]),
+    database.query("SELECT count(*)::int AS count,COALESCE(sum(p.amount_kobo),0)::text AS total_kobo FROM payouts p JOIN memberships m ON m.id=p.membership_id WHERE m.user_id=$1 AND p.status IN ('simulated','sent','confirmed')",[signedIn.id]),
+    database.query(`SELECT * FROM (
+      SELECT 'contribution' AS kind,c.amount_kobo,c.paid_at AS occurred_at,c.payment_reference AS reference,g.name AS group_name
+        FROM contributions c JOIN memberships m ON m.id=c.membership_id JOIN cycles cy ON cy.id=c.cycle_id JOIN groups g ON g.id=cy.group_id
+       WHERE m.user_id=$1 AND c.status='confirmed'
+      UNION ALL
+      SELECT 'payout' AS kind,p.amount_kobo,p.sent_at AS occurred_at,p.partner_reference AS reference,g.name AS group_name
+        FROM payouts p JOIN memberships m ON m.id=p.membership_id JOIN cycles cy ON cy.id=p.cycle_id JOIN groups g ON g.id=cy.group_id
+       WHERE m.user_id=$1
+    ) activity ORDER BY occurred_at DESC NULLS LAST LIMIT 20`,[signedIn.id]),
+    database.query(`SELECT g.id AS group_id,g.name AS group_name,c.cycle_number,c.due_at,c.status,
+      (c.recipient_membership_id=m.id) AS is_my_payout
+      FROM memberships m JOIN groups g ON g.id=m.group_id JOIN cycles c ON c.group_id=g.id
+      WHERE m.user_id=$1 AND m.status='joined' AND c.status IN ('scheduled','open','collecting','held')
+      ORDER BY c.due_at LIMIT 10`,[signedIn.id])
+  ]);
+  return { user: { id:signedIn.id,phoneE164:signedIn.phone_e164,fullName:signedIn.full_name }, groups:groupStats.rows[0], contributions:contributionStats.rows[0], payouts:payoutStats.rows[0], recent:recent.rows, upcoming:upcoming.rows, sandbox:true };
+});
+
 app.post("/v1/auth/logout",async(request,reply)=>{
   if(!database)return reply.code(503).send({error:"Database unavailable"});
   const token=request.headers.authorization?.match(/^Bearer (.+)$/)?.[1];
