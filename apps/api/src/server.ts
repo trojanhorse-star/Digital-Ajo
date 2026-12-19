@@ -23,7 +23,7 @@ async function migrateDatabase() {
 const app = Fastify({ logger: true });
 
 app.get("/app", async (_request, reply) => {
-  const html = await readFile(resolve(process.cwd(), "apps/api/public/app.html"), "utf8");
+  const html = await readFile(resolve(process.cwd(), "public/app.html"), "utf8");
   return reply.type("text/html; charset=utf-8").header("cache-control", "no-store").send(html);
 });
 
@@ -47,6 +47,24 @@ const safeHexEqual = (left: string, right: string) => {
   if (!/^[a-f0-9]{64}$/i.test(left) || !/^[a-f0-9]{64}$/i.test(right)) return false;
   return timingSafeEqual(Buffer.from(left, "hex"), Buffer.from(right, "hex"));
 };
+
+type SessionUser = { id: string; phone_e164: string; full_name: string | null; verification_tier: number };
+async function getSessionUser(authorization: string | undefined): Promise<SessionUser | null> {
+  if (!database) return null;
+  const token = authorization?.match(/^Bearer ([A-Za-z0-9_-]{32,})$/)?.[1];
+  if (!token) return null;
+  const hash = createHash("sha256").update(token).digest("hex");
+  const result = await database.query(
+    "SELECT u.id,u.phone_e164,u.full_name,u.verification_tier FROM auth_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now()",
+    [hash]
+  );
+  return result.rowCount ? result.rows[0] as SessionUser : null;
+}
+async function requireSession(authorization: string | undefined, reply: { code: (status: number) => { send: (body: unknown) => unknown } }): Promise<SessionUser | null> {
+  const user = await getSessionUser(authorization);
+  if (!user) { reply.code(401).send({ error: "A valid signed-in session is required" }); return null; }
+  return user;
+}
 
 app.post<{ Body: { phoneE164: string } }>("/v1/auth/otp/request", async (request, reply) => {
   if (!database) return reply.code(503).send({ error: "Database unavailable" });
@@ -117,10 +135,12 @@ type CreateGroupBody = { config: Omit<GroupConfig, "startDate"> & { startDate: s
 
 app.post<{ Body: CreateGroupBody }>("/v1/groups", async (request, reply) => {
   if (!database) return reply.code(503).send({ error: "Database is required" });
+  const signedIn = await requireSession(request.headers.authorization, reply);
+  if (!signedIn) return;
   const body = request.body;
   try {
-    if (!body?.organizer || typeof body.organizer.phoneE164 !== "string" || !/^\+[1-9]\d{7,14}$/.test(body.organizer.phoneE164)) {
-      return reply.code(400).send({ error: "A valid organizer.phoneE164 is required" });
+    if (!body?.organizer || body.organizer.phoneE164 !== signedIn.phone_e164) {
+      return reply.code(403).send({ error: "Organizer phone must match the verified signed-in account" });
     }
     if (body.organizer.fullName && body.organizer.fullName.length > 120) {
       return reply.code(400).send({ error: "Organizer name is too long" });
@@ -137,13 +157,8 @@ app.post<{ Body: CreateGroupBody }>("/v1/groups", async (request, reply) => {
     const client = await database.connect();
     try {
       await client.query("BEGIN");
-      const user = await client.query(
-        `INSERT INTO users(phone_e164, full_name) VALUES ($1, $2)
-         ON CONFLICT(phone_e164) DO UPDATE SET full_name = COALESCE(EXCLUDED.full_name, users.full_name), updated_at = now()
-         RETURNING id`,
-        [body.organizer.phoneE164, body.organizer.fullName ?? null]
-      );
-      const userId = user.rows[0].id as string;
+      const userId = signedIn.id;
+      if (body.organizer.fullName && !signedIn.full_name) await client.query("UPDATE users SET full_name=$2,updated_at=now() WHERE id=$1", [userId, body.organizer.fullName]);
       const inserted = await client.query(
         `INSERT INTO groups(organizer_id, name, contribution_kobo, frequency, member_count, start_date, payout_method, payout_order, status)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,'draft') RETURNING id, created_at`,
@@ -233,15 +248,17 @@ type JoinGroupBody = { phoneE164: string; fullName?: string; inviteCode: string;
 
 app.post<{ Params: { groupId: string }; Body: InvitationBody }>("/v1/groups/:groupId/invitations", async (request, reply) => {
   if (!database) return reply.code(503).send({ error: "Database is required" });
+  const signedIn = await requireSession(request.headers.authorization, reply);
+  if (!signedIn) return;
   const body = request.body;
-  if (!body || typeof body.createdByPhoneE164 !== "string" || !/^\+[1-9]\d{7,14}$/.test(body.createdByPhoneE164)) return reply.code(400).send({ error: "Valid organizer phone required" });
+  if (!body || body.createdByPhoneE164 !== signedIn.phone_e164) return reply.code(403).send({ error: "Organizer phone must match the verified signed-in account" });
   const hours = body.expiresInHours ?? 72;
   const maxUses = body.maxUses ?? 1;
   if (!Number.isInteger(hours) || hours < 1 || hours > 720 || !Number.isInteger(maxUses) || maxUses < 1 || maxUses > 29) return reply.code(400).send({ error: "Invalid expiry or use limit" });
   const client = await database.connect();
   try {
     await client.query("BEGIN");
-    const group = await client.query("SELECT g.member_count,u.id AS organizer_id FROM groups g JOIN users u ON u.id=g.organizer_id WHERE g.id=$1 AND u.phone_e164=$2 FOR UPDATE OF g", [request.params.groupId, body.createdByPhoneE164]);
+    const group = await client.query("SELECT g.member_count,u.id AS organizer_id FROM groups g JOIN users u ON u.id=g.organizer_id WHERE g.id=$1 AND g.organizer_id=$2 FOR UPDATE OF g", [request.params.groupId, signedIn.id]);
     if (!group.rowCount) { await client.query("ROLLBACK"); return reply.code(403).send({ error: "Only the organizer can invite members" }); }
     const count = await client.query("SELECT count(*)::int AS joined FROM memberships WHERE group_id=$1 AND status='joined'", [request.params.groupId]);
     const remaining = Number(group.rows[0].member_count) - Number(count.rows[0].joined);
@@ -259,8 +276,10 @@ app.post<{ Params: { groupId: string }; Body: InvitationBody }>("/v1/groups/:gro
 
 app.post<{ Params: { groupId: string }; Body: JoinGroupBody }>("/v1/groups/:groupId/join", async (request, reply) => {
   if (!database) return reply.code(503).send({ error: "Database is required" });
+  const signedIn = await requireSession(request.headers.authorization, reply);
+  if (!signedIn) return;
   const body = request.body;
-  if (!body || typeof body.phoneE164 !== "string" || !/^\+[1-9]\d{7,14}$/.test(body.phoneE164) || typeof body.inviteCode !== "string" || body.inviteCode.length < 20 || !Number.isInteger(body.acceptedRulesVersion) || (body.fullName !== undefined && (typeof body.fullName !== "string" || body.fullName.length > 120))) return reply.code(400).send({ error: "Valid phone, invite code and accepted rules version required" });
+  if (!body || body.phoneE164 !== signedIn.phone_e164 || typeof body.inviteCode !== "string" || body.inviteCode.length < 20 || !Number.isInteger(body.acceptedRulesVersion) || (body.fullName !== undefined && (typeof body.fullName !== "string" || body.fullName.length > 120))) return reply.code(400).send({ error: "Signed-in phone, invite code and accepted rules version required" });
   const tokenHash = createHash("sha256").update(body.inviteCode).digest("hex");
   const client = await database.connect();
   try {
@@ -271,8 +290,8 @@ app.post<{ Params: { groupId: string }; Body: JoinGroupBody }>("/v1/groups/:grou
     if (new Date(invite.expires_at).getTime() <= Date.now() || Number(invite.uses) >= Number(invite.max_uses)) { await client.query("ROLLBACK"); return reply.code(410).send({ error: "Invitation expired or fully used" }); }
     if (Number(invite.rules_version) !== body.acceptedRulesVersion) { await client.query("ROLLBACK"); return reply.code(409).send({ error: "Accept the current group rules", currentRulesVersion: Number(invite.rules_version) }); }
     if (["completed","cancelled"].includes(invite.status)) { await client.query("ROLLBACK"); return reply.code(409).send({ error: "Group is not accepting members" }); }
-    const user = await client.query("INSERT INTO users(phone_e164,full_name) VALUES ($1,$2) ON CONFLICT(phone_e164) DO UPDATE SET full_name=COALESCE(EXCLUDED.full_name,users.full_name),updated_at=now() RETURNING id", [body.phoneE164, body.fullName ?? null]);
-    const userId = user.rows[0].id;
+    const userId = signedIn.id;
+    if (body.fullName && !signedIn.full_name) await client.query("UPDATE users SET full_name=$2,updated_at=now() WHERE id=$1", [userId, body.fullName]);
     const existing = await client.query("SELECT id,status FROM memberships WHERE group_id=$1 AND user_id=$2", [request.params.groupId, userId]);
     if (existing.rowCount && existing.rows[0].status === "joined") { await client.query("ROLLBACK"); return reply.code(409).send({ error: "Already a member" }); }
     const count = await client.query("SELECT count(*)::int AS joined FROM memberships WHERE group_id=$1 AND status='joined'", [request.params.groupId]);
@@ -437,8 +456,14 @@ app.post<{
   } finally { client.release(); }
 });
 
-// Read-only sandbox admin view. This is deliberately not exposed as a production admin surface.
-app.get("/v1/admin/snapshot", async (_request, reply) => {
+// Read-only sandbox admin view. A separate secret is required; it is disabled by default.
+const adminApiToken = process.env.ADMIN_API_TOKEN;
+app.get("/v1/admin/snapshot", async (request, reply) => {
+  if (!adminApiToken) return reply.code(503).send({ error: "Admin access is disabled until ADMIN_API_TOKEN is configured." });
+  const supplied = request.headers.authorization?.match(/^Bearer (.+)$/)?.[1] ?? "";
+  const expected = Buffer.from(adminApiToken);
+  const actual = Buffer.from(supplied);
+  if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) return reply.code(401).send({ error: "Admin authentication required" });
   if (!database) return reply.code(503).send({ error: "Database is required" });
   const [groups,payments,payouts,ledger] = await Promise.all([
     database.query("SELECT id,name,status,member_count FROM groups ORDER BY created_at DESC LIMIT 100"),
