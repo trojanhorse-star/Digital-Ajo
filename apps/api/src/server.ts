@@ -194,8 +194,10 @@ app.post<{ Body: CreateGroupBody }>("/v1/groups", async (request, reply) => {
   }
 });
 
-app.get("/v1/groups", async (_request, reply) => {
+app.get("/v1/groups", async (request, reply) => {
   if (!database) return reply.code(503).send({ error: "Database is required" });
+  const signedIn = await requireSession(request.headers.authorization, reply);
+  if (!signedIn) return;
   const result = await database.query(
     `SELECT g.id, g.name, g.contribution_kobo, g.frequency, g.member_count, g.start_date,
             g.payout_method, g.status, g.created_at, u.full_name AS organizer_name,
@@ -203,23 +205,28 @@ app.get("/v1/groups", async (_request, reply) => {
             (SELECT count(*)::int FROM memberships m WHERE m.group_id = g.id AND m.status = 'joined') AS joined_members
        FROM groups g JOIN users u ON u.id = g.organizer_id
        JOIN group_rules r ON r.group_id = g.id AND r.version = g.rules_version
-      ORDER BY g.created_at DESC LIMIT 100`
+       JOIN memberships mine ON mine.group_id=g.id AND mine.user_id=$1 AND mine.status='joined'
+      ORDER BY g.created_at DESC LIMIT 100`,[signedIn.id]
   );
   return { groups: result.rows, persisted: true, sandbox: true };
 });
 
 app.get<{ Params: { groupId: string } }>("/v1/groups/:groupId", async (request, reply) => {
   if (!database) return reply.code(503).send({ error: "Database is required" });
+  const signedIn = await requireSession(request.headers.authorization, reply);
+  if (!signedIn) return;
+  const access = await database.query("SELECT 1 FROM memberships WHERE group_id=$1 AND user_id=$2 AND status='joined'",[request.params.groupId,signedIn.id]);
+  if (!access.rowCount) return reply.code(404).send({ error: "Group not found" });
   const group = await database.query(
     `SELECT g.id,g.name,g.contribution_kobo,g.frequency,g.member_count,g.start_date,g.payout_method,g.payout_order,g.status,g.rules_version,
-            r.grace_period_hours,r.late_fee_kobo,r.default_policy,r.platform_fee_kobo,u.full_name AS organizer_name
+            r.grace_period_hours,r.late_fee_kobo,r.default_policy,r.platform_fee_kobo,u.full_name AS organizer_name,(g.organizer_id=$2) AS is_organizer
        FROM groups g JOIN users u ON u.id=g.organizer_id
        JOIN group_rules r ON r.group_id=g.id AND r.version=g.rules_version WHERE g.id=$1`,
-    [request.params.groupId]);
+    [request.params.groupId,signedIn.id]);
   if (!group.rowCount) return reply.code(404).send({ error: "Group not found" });
   const [members,cycles] = await Promise.all([
-    database.query(`SELECT m.id,m.position,m.status,m.joined_at,m.accepted_rules_version,u.full_name
-      FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 ORDER BY m.position`,[request.params.groupId]),
+    database.query(`SELECT m.id,m.position,m.status,m.joined_at,m.accepted_rules_version,u.full_name,(m.user_id=$2) AS is_current_user
+      FROM memberships m JOIN users u ON u.id=m.user_id WHERE m.group_id=$1 ORDER BY m.position`,[request.params.groupId,signedIn.id]),
     database.query(`SELECT c.id,c.cycle_number,c.opens_at,c.due_at,c.grace_ends_at,c.status,
        u.full_name AS recipient_name,m.position AS recipient_position,
        (SELECT count(*)::int FROM contributions x WHERE x.cycle_id=c.id AND x.status='confirmed') AS paid_members,
@@ -233,6 +240,10 @@ app.get<{ Params: { groupId: string } }>("/v1/groups/:groupId", async (request, 
 
 app.get<{ Params: { groupId: string } }>("/v1/groups/:groupId/ledger", async (request, reply) => {
   if (!database) return reply.code(503).send({ error: "Database is required" });
+  const signedIn = await requireSession(request.headers.authorization, reply);
+  if (!signedIn) return;
+  const access = await database.query("SELECT 1 FROM memberships WHERE group_id=$1 AND user_id=$2 AND status='joined'",[request.params.groupId,signedIn.id]);
+  if (!access.rowCount) return reply.code(404).send({ error: "Group not found" });
   const result = await database.query(
     `SELECT t.reference,t.occurred_at,e.side,e.amount_kobo,a.account_code
        FROM ledger_transactions t JOIN ledger_entries e ON e.transaction_id=t.id
@@ -336,6 +347,8 @@ app.post<{
   Body: { cycleNumber: number; memberPosition: number; amountKobo: number; idempotencyKey: string };
 }>("/v1/groups/:groupId/contributions/mock", async (request, reply) => {
   if (!database) return reply.code(503).send({ error: "Database is required" });
+  const signedIn = await requireSession(request.headers.authorization, reply);
+  if (!signedIn) return;
   const body = request.body;
   if (!body || !Number.isInteger(body.cycleNumber) || body.cycleNumber < 1 ||
       !Number.isInteger(body.memberPosition) || body.memberPosition < 1 ||
@@ -347,7 +360,7 @@ app.post<{
   try {
     await client.query("BEGIN");
     await client.query("SELECT pg_advisory_xact_lock(hashtext($1))", [body.idempotencyKey]);
-    const requestFingerprint = [request.params.groupId,body.cycleNumber,body.memberPosition,body.amountKobo].join(":");
+    const requestFingerprint = [signedIn.id,request.params.groupId,body.cycleNumber,body.amountKobo].join(":");
     const previous = await client.query("SELECT operation,response FROM idempotency_keys WHERE key=$1 FOR UPDATE", [body.idempotencyKey]);
     if (previous.rowCount) {
       if (previous.rows[0].operation !== "mock_contribution" || previous.rows[0].response?.requestFingerprint !== requestFingerprint) { await client.query("ROLLBACK"); return reply.code(409).send({ error: "Idempotency key was already used for a different request" }); }
@@ -359,13 +372,15 @@ app.post<{
     const cycle = await client.query(
       `SELECT c.id AS cycle_id,c.status AS cycle_status,c.opens_at,g.contribution_kobo,m.id AS membership_id
          FROM cycles c JOIN groups g ON g.id=c.group_id
-         JOIN memberships m ON m.group_id=g.id AND m.position=$3 AND m.status='joined'
+         JOIN memberships m ON m.group_id=g.id AND m.user_id=$3 AND m.status='joined'
         WHERE c.group_id=$1 AND c.cycle_number=$2
         FOR UPDATE OF c,m`,
-      [request.params.groupId, body.cycleNumber, body.memberPosition]
+      [request.params.groupId, body.cycleNumber, signedIn.id]
     );
     if (!cycle.rowCount) { await client.query("ROLLBACK"); return reply.code(404).send({ error: "Active cycle or joined member position not found" }); }
     const row = cycle.rows[0];
+    const ownPosition = await client.query("SELECT position FROM memberships WHERE id=$1",[row.membership_id]);
+    if (Number(body.memberPosition) !== Number(ownPosition.rows[0]?.position)) { await client.query("ROLLBACK"); return reply.code(403).send({ error: "Contribution must belong to your own membership" }); }
     if (row.cycle_status === "closed" || row.cycle_status === "paid") { await client.query("ROLLBACK"); return reply.code(409).send({ error: "Cycle is closed" }); }
     if (new Date(row.opens_at).getTime() > Date.now()) { await client.query("ROLLBACK"); return reply.code(409).send({ error: "Contribution window has not opened" }); }
     if (BigInt(body.amountKobo) !== BigInt(row.contribution_kobo)) { await client.query("ROLLBACK"); return reply.code(400).send({ error: "Contribution must match the agreed group amount" }); }
@@ -403,6 +418,10 @@ app.post<{
   Body: { cycleNumber: number };
 }>("/v1/groups/:groupId/cycles/close", async (request, reply) => {
   if (!database) return reply.code(503).send({ error: "Database is required" });
+  const signedIn = await requireSession(request.headers.authorization, reply);
+  if (!signedIn) return;
+  const organizer = await database.query("SELECT 1 FROM groups WHERE id=$1 AND organizer_id=$2",[request.params.groupId,signedIn.id]);
+  if (!organizer.rowCount) return reply.code(403).send({ error: "Only the group organizer can close a cycle" });
   if (!request.body || !Number.isInteger(request.body.cycleNumber) || request.body.cycleNumber < 1) return reply.code(400).send({ error: "Valid cycleNumber required" });
   const client = await database.connect();
   try {
