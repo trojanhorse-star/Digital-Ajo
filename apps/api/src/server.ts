@@ -6,9 +6,12 @@ const ajo = new AjoService();
 
 app.get("/health", async () => ({ status: "ok", service: "digital-ajo-api", mode: "sandbox" }));
 
-app.post<{ Body: { config: GroupConfig; payoutOrder: number[] } }>("/v1/groups", async (request, reply) => {
+type CreateGroupBody = { config: Omit<GroupConfig, "startDate"> & { startDate: string }; payoutOrder: number[] };
+
+app.post<{ Body: CreateGroupBody }>("/v1/groups", async (request, reply) => {
   try {
-    const group = ajo.createGroup(request.body.config, request.body.payoutOrder);
+    const config: GroupConfig = { ...request.body.config, startDate: new Date(request.body.config.startDate) };
+    const group = ajo.createGroup(config, request.body.payoutOrder);
     return reply.code(201).send({ group });
   } catch (error) {
     return reply.code(400).send({ error: error instanceof Error ? error.message : "Invalid group" });
