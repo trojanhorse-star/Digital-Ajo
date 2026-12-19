@@ -2,7 +2,7 @@ import Fastify from "fastify";
 import { Pool } from "pg";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
-import { createHash, randomBytes, randomInt } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import { AjoService, type GroupConfig } from "../../../packages/core/src/index.js";
 
 const database = process.env.DATABASE_URL ? new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.DATABASE_SSL === "false" ? false : { rejectUnauthorized: false }, max: 5, idleTimeoutMillis: 30_000, connectionTimeoutMillis: 10_000 }) : null;
@@ -42,6 +42,11 @@ app.addHook("onClose", async () => { await database?.end(); });
 const authSecret = process.env.AUTH_OTP_SECRET;
 const otpDeliveryUrl = process.env.OTP_DELIVERY_URL;
 const otpDeliveryToken = process.env.OTP_DELIVERY_TOKEN;
+const otpDigest = (phone: string, code: string) => createHmac("sha256", authSecret ?? "").update(phone + ":" + code).digest("hex");
+const safeHexEqual = (left: string, right: string) => {
+  if (!/^[a-f0-9]{64}$/i.test(left) || !/^[a-f0-9]{64}$/i.test(right)) return false;
+  return timingSafeEqual(Buffer.from(left, "hex"), Buffer.from(right, "hex"));
+};
 
 app.post<{ Body: { phoneE164: string } }>("/v1/auth/otp/request", async (request, reply) => {
   if (!database) return reply.code(503).send({ error: "Database unavailable" });
@@ -51,7 +56,7 @@ app.post<{ Body: { phoneE164: string } }>("/v1/auth/otp/request", async (request
   const recent = await database.query("SELECT count(*)::int AS count FROM auth_challenges WHERE phone_e164=$1 AND created_at > now()-interval '1 hour'",[phone]);
   if (Number(recent.rows[0].count) >= 5) return reply.code(429).send({ error: "Too many codes requested. Try again later." });
   const code = String(randomInt(100000, 1000000));
-  const codeHash = createHash("sha256").update(authSecret + ":" + phone + ":" + code).digest("hex");
+  const codeHash = otpDigest(phone, code);
   const challenge = await database.query("INSERT INTO auth_challenges(phone_e164,code_hash,expires_at) VALUES ($1,$2,now()+interval '5 minutes') RETURNING id",[phone,codeHash]);
   try {
     const delivery = await fetch(otpDeliveryUrl,{method:"POST",headers:{"content-type":"application/json","authorization":"Bearer "+otpDeliveryToken},body:JSON.stringify({to:phone,message:"Your Digital Ajo verification code is "+code+". It expires in 5 minutes."})});
@@ -76,8 +81,8 @@ app.post<{ Body: { challengeId:string; phoneE164:string; code:string } }>("/v1/a
     if(!result.rowCount){await client.query("ROLLBACK");return reply.code(400).send({error:"Invalid or expired code"});}
     const challenge=result.rows[0];
     if(challenge.consumed_at||new Date(challenge.expires_at).getTime()<Date.now()||Number(challenge.attempts)>=5){await client.query("ROLLBACK");return reply.code(400).send({error:"Invalid or expired code"});}
-    const supplied=createHash("sha256").update(authSecret+":"+phoneE164+":"+code).digest("hex");
-    if(supplied!==challenge.code_hash){await client.query("UPDATE auth_challenges SET attempts=attempts+1 WHERE id=$1",[challengeId]);await client.query("COMMIT");return reply.code(400).send({error:"Invalid or expired code"});}
+    const supplied=otpDigest(phoneE164,code);
+    if(!safeHexEqual(supplied,String(challenge.code_hash).trim())){await client.query("UPDATE auth_challenges SET attempts=attempts+1 WHERE id=$1",[challengeId]);await client.query("COMMIT");return reply.code(400).send({error:"Invalid or expired code"});}
     await client.query("UPDATE auth_challenges SET consumed_at=now() WHERE id=$1",[challengeId]);
     const user=await client.query("INSERT INTO users(phone_e164) VALUES ($1) ON CONFLICT(phone_e164) DO UPDATE SET updated_at=now() RETURNING id,phone_e164,full_name,verification_tier",[phoneE164]);
     const token=randomBytes(32).toString("base64url");
