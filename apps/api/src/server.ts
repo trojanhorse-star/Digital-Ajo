@@ -9,10 +9,10 @@ const database = process.env.DATABASE_URL ? new Pool({ connectionString: process
 async function migrateDatabase() {
   if (!database) return;
   await database.query("CREATE TABLE IF NOT EXISTS schema_migrations (name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())");
-  for (const name of ["0001_initial.sql", "0002_ledger_immutability.sql", "0003_ledger_balance_check.sql", "0004_group_invitations.sql", "0005_persistent_cycles.sql", "0006_auth_sessions.sql"]) {
+  for (const name of ["0001_initial.sql", "0002_ledger_immutability.sql", "0003_ledger_balance_check.sql", "0004_group_invitations.sql", "0005_persistent_cycles.sql", "0006_auth_sessions.sql", "0007_trust_features.sql"]) {
     const done = await database.query("SELECT 1 FROM schema_migrations WHERE name = $1", [name]);
     if (done.rowCount) continue;
-    const sql = await readFile(resolve(process.cwd(), "migrations", name), "utf8");
+    const sql = await readFile(resolve(process.cwd(), "apps/api/migrations", name), "utf8");
     const client = await database.connect();
     try { await client.query("BEGIN"); await client.query(sql); await client.query("INSERT INTO schema_migrations(name) VALUES ($1)", [name]); await client.query("COMMIT"); }
     catch (error) { await client.query("ROLLBACK"); throw error; }
@@ -23,7 +23,7 @@ async function migrateDatabase() {
 const app = Fastify({ logger: true });
 
 app.get("/app", async (_request, reply) => {
-  const html = await readFile(resolve(process.cwd(), "public/app.html"), "utf8");
+  const html = await readFile(resolve(process.cwd(), "apps/api/public/app.html"), "utf8");
   return reply.type("text/html; charset=utf-8").header("cache-control", "no-store").send(html);
 });
 
@@ -120,6 +120,80 @@ app.get("/v1/auth/me",async(request,reply)=>{
   const result=await database.query("SELECT u.id,u.phone_e164,u.full_name,u.verification_tier FROM auth_sessions s JOIN users u ON u.id=s.user_id WHERE s.token_hash=$1 AND s.revoked_at IS NULL AND s.expires_at>now()",[hash]);
   if(!result.rowCount)return reply.code(401).send({error:"Session expired"});
   return {user:result.rows[0]};
+});
+
+app.get("/v1/system/readiness", async (_request, reply) => {
+  const checks = {
+    database: !!database,
+    otp: !!(authSecret && otpDeliveryUrl && otpDeliveryToken),
+    payments: !!(process.env.PAYMENTS_PROVIDER && process.env.PAYMENTS_API_KEY && process.env.PAYMENTS_WEBHOOK_SECRET),
+    kyc: !!(process.env.KYC_PROVIDER && process.env.KYC_API_KEY),
+    admin: !!process.env.ADMIN_API_TOKEN
+  };
+  const blockers = Object.entries(checks).filter(([key, ready]) => key !== "database" && !ready).map(([key]) => key);
+  if (!checks.database) blockers.unshift("database");
+  return reply.send({ mode: "sandbox", readyForLiveMoney: false, checks, blockers, note: "Live money remains disabled until licensed payment, KYC, SMS and operational controls are configured and verified." });
+});
+
+app.post<{ Params: { groupId: string }; Body: { cycleId: string; subject: string; description: string } }>("/v1/groups/:groupId/disputes", async (request, reply) => {
+  if (!database) return reply.code(503).send({ error: "Database unavailable" });
+  const user = await requireSession(request.headers.authorization, reply); if (!user) return;
+  const { cycleId, subject, description } = request.body || {};
+  if (typeof cycleId !== "string" || typeof subject !== "string" || subject.trim().length < 5 || subject.length > 120 || typeof description !== "string" || description.trim().length < 20 || description.length > 4000) return reply.code(400).send({ error: "A cycleId, subject (5–120 characters) and description (20–4000 characters) are required" });
+  const member = await database.query("SELECT m.id FROM memberships m JOIN cycles c ON c.group_id=m.group_id WHERE m.group_id=$1 AND c.id=$2 AND m.user_id=$3 AND m.status='joined'", [request.params.groupId, cycleId, user.id]);
+  if (!member.rowCount) return reply.code(404).send({ error: "Group cycle or membership not found" });
+  const created = await database.query("INSERT INTO disputes(cycle_id,raised_by,subject,description,evidence) VALUES ($1,$2,$3,$4,'[]'::jsonb) RETURNING id,status,subject,description,created_at", [cycleId,user.id,subject.trim(),description.trim()]);
+  await database.query("INSERT INTO audit_log(actor_user_id,action,entity_type,entity_id,after_state) VALUES ($1,'dispute.created','dispute',$2,$3::jsonb)", [user.id,created.rows[0].id,JSON.stringify({groupId:request.params.groupId,cycleId})]);
+  await database.query("INSERT INTO notifications(user_id,type,title,body) SELECT organizer_id,'dispute.opened','New group dispute',$2 FROM groups WHERE id=$1", [request.params.groupId,`A member opened a dispute: ${subject.trim()}`]);
+  return reply.code(201).send({ dispute: created.rows[0] });
+});
+
+app.get("/v1/groups/:groupId/disputes", async (request, reply) => {
+  if (!database) return reply.code(503).send({ error: "Database unavailable" });
+  const user = await requireSession(request.headers.authorization, reply); if (!user) return;
+  const member = await database.query("SELECT 1 FROM memberships WHERE group_id=$1 AND user_id=$2 AND status='joined'", [ (request.params as {groupId:string}).groupId, user.id ]);
+  if (!member.rowCount) return reply.code(404).send({ error: "Group not found" });
+  const rows = await database.query("SELECT d.id,d.cycle_id,d.subject,d.description,d.status,d.resolution,d.created_at,d.resolved_at,u.full_name AS raised_by_name FROM disputes d JOIN cycles c ON c.id=d.cycle_id JOIN users u ON u.id=d.raised_by WHERE c.group_id=$1 ORDER BY d.created_at DESC LIMIT 100", [(request.params as {groupId:string}).groupId]);
+  return { disputes: rows.rows };
+});
+
+app.post<{ Params: { disputeId: string }; Body: { status: "resolved" | "rejected"; resolution: string } }>("/v1/disputes/:disputeId/resolve", async (request, reply) => {
+  if (!database) return reply.code(503).send({ error: "Database unavailable" });
+  const user = await requireSession(request.headers.authorization, reply); if (!user) return;
+  const { status, resolution } = request.body || {};
+  if (!["resolved","rejected"].includes(status) || typeof resolution !== "string" || resolution.trim().length < 10 || resolution.length > 2000) return reply.code(400).send({ error: "Choose resolved or rejected and provide a 10–2000 character explanation" });
+  const dispute = await database.query("SELECT d.id,d.status,g.organizer_id FROM disputes d JOIN cycles c ON c.id=d.cycle_id JOIN groups g ON g.id=c.group_id WHERE d.id=$1", [request.params.disputeId]);
+  if (!dispute.rowCount) return reply.code(404).send({ error: "Dispute not found" });
+  if (dispute.rows[0].organizer_id !== user.id) return reply.code(403).send({ error: "Only the group organizer can resolve this dispute" });
+  if (["resolved","rejected"].includes(dispute.rows[0].status)) return reply.code(409).send({ error: "This dispute has already been closed" });
+  const updated = await database.query("UPDATE disputes SET status=$2,resolution=$3,resolved_at=now(),updated_at=now() WHERE id=$1 RETURNING id,status,resolution,resolved_at", [request.params.disputeId,status,resolution.trim()]);
+  await database.query("INSERT INTO audit_log(actor_user_id,action,entity_type,entity_id,before_state,after_state) VALUES ($1,'dispute.resolved','dispute',$2,$3::jsonb,$4::jsonb)", [user.id,request.params.disputeId,JSON.stringify({status:dispute.rows[0].status}),JSON.stringify(updated.rows[0])]);
+  await database.query("INSERT INTO notifications(user_id,type,title,body) SELECT raised_by,'dispute.updated','Dispute updated',$2 FROM disputes WHERE id=$1", [request.params.disputeId,`Your dispute has been ${status}. ${resolution.trim()}`]);
+  return { dispute: updated.rows[0] };
+});
+
+app.get("/v1/reliability/me", async (request, reply) => {
+  if (!database) return reply.code(503).send({ error: "Database unavailable" });
+  const user = await requireSession(request.headers.authorization, reply); if (!user) return;
+  const rows = await database.query("SELECT event_type,points_delta,explanation,created_at FROM reliability_events WHERE user_id=$1 ORDER BY created_at DESC LIMIT 100", [user.id]);
+  if (!rows.rowCount) return { label: "New member", score: null, explanation: "A reliability score appears after eligible contribution history exists.", events: [] };
+  const total = rows.rows.reduce((n: number, e: {points_delta:number}) => n + Number(e.points_delta), 0);
+  const score = Math.max(0,Math.min(100,70+total));
+  return { label: "Reliability score", score, explanation: "Calculated from recorded contribution and dispute events. You can challenge an incorrect event through a group dispute.", events: rows.rows };
+});
+
+app.get("/v1/notifications", async (request, reply) => {
+  if (!database) return reply.code(503).send({ error: "Database unavailable" });
+  const user = await requireSession(request.headers.authorization, reply); if (!user) return;
+  const rows = await database.query("SELECT id,type,title,body,read_at,created_at FROM notifications WHERE user_id=$1 ORDER BY created_at DESC LIMIT 100", [user.id]);
+  return { notifications: rows.rows };
+});
+app.post<{ Params: { notificationId: string } }>("/v1/notifications/:notificationId/read", async (request, reply) => {
+  if (!database) return reply.code(503).send({ error: "Database unavailable" });
+  const user = await requireSession(request.headers.authorization, reply); if (!user) return;
+  const result = await database.query("UPDATE notifications SET read_at=COALESCE(read_at,now()) WHERE id=$1 AND user_id=$2 RETURNING id,read_at", [request.params.notificationId,user.id]);
+  if (!result.rowCount) return reply.code(404).send({ error: "Notification not found" });
+  return { notification: result.rows[0] };
 });
 
 app.get("/v1/dashboard", async (request, reply) => {
@@ -396,7 +470,7 @@ app.post<{
       return reply.code(200).send({ ...replay, replayed: true });
     }
     const cycle = await client.query(
-      `SELECT c.id AS cycle_id,c.status AS cycle_status,c.opens_at,g.contribution_kobo,m.id AS membership_id
+      `SELECT c.id AS cycle_id,c.status AS cycle_status,c.opens_at,c.due_at,g.contribution_kobo,m.id AS membership_id
          FROM cycles c JOIN groups g ON g.id=c.group_id
          JOIN memberships m ON m.group_id=g.id AND m.user_id=$3 AND m.status='joined'
         WHERE c.group_id=$1 AND c.cycle_number=$2
@@ -416,6 +490,9 @@ app.post<{
        VALUES ($1,$2,$3,'confirmed',now(),$4,$5) RETURNING id,cycle_id,membership_id,amount_kobo,status,paid_at,payment_reference`,
       [row.cycle_id,row.membership_id,body.amountKobo,reference,body.idempotencyKey]
     );
+    const reliabilityType = Date.now() <= new Date(row.due_at).getTime() ? "on_time_contribution" : "late_contribution";
+    await client.query("INSERT INTO reliability_events(user_id,group_id,cycle_id,event_type,points_delta,explanation) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING", [signedIn.id,request.params.groupId,row.cycle_id,reliabilityType,reliabilityType === "on_time_contribution" ? 2 : -2,reliabilityType === "on_time_contribution" ? "Contribution confirmed by the cycle due date." : "Contribution confirmed after the cycle due date."]);
+    await client.query("INSERT INTO notifications(user_id,type,title,body) VALUES ($1,'contribution.confirmed','Contribution recorded',$2)", [signedIn.id,`Your sandbox contribution of ${body.amountKobo} kobo was recorded for cycle ${body.cycleNumber}.`]);
     await client.query("INSERT INTO ledger_accounts(account_code,owner_type,owner_id) VALUES ($1,'group',$2),($3,'system',NULL) ON CONFLICT(account_code) DO NOTHING",
       [`group_funds:${request.params.groupId}`,request.params.groupId,`mock_partner_clearing:${request.params.groupId}`]);
     const transaction = await client.query("INSERT INTO ledger_transactions(reference,occurred_at) VALUES ($1,now()) RETURNING id",[reference]);
@@ -491,6 +568,8 @@ app.post<{
        SELECT $1::uuid,id,'credit',$3 FROM ledger_accounts WHERE account_code=$4`,
       [transaction.rows[0].id,`group_funds:${request.params.groupId}`,payoutKobo.toString(),`mock_payouts:${request.params.groupId}`]);
     await client.query("UPDATE cycles SET status='closed' WHERE id=$1",[cycle.id]);
+    const recipient = await client.query("SELECT user_id FROM memberships WHERE id=$1",[cycle.recipient_membership_id]);
+    if (recipient.rowCount) await client.query("INSERT INTO notifications(user_id,type,title,body) VALUES ($1,'payout.simulated','Payout recorded',$2)",[recipient.rows[0].user_id,`A simulated payout of ${payoutKobo.toString()} kobo was recorded for cycle ${request.body.cycleNumber}. No real money was moved.`]);
     await client.query("INSERT INTO audit_log(action,entity_type,entity_id,after_state) VALUES ('payout.simulated','payout',$1,$2::jsonb)",[payout.rows[0].id,JSON.stringify({ groupId:request.params.groupId,cycleNumber:request.body.cycleNumber,amountKobo:payoutKobo.toString(),reference })]);
     await client.query("COMMIT");
     return reply.send({ payout:payout.rows[0],complete,paidMembers:paidCount,requiredMembers:Number(cycle.member_count),sandbox:true });
